@@ -591,7 +591,7 @@
           <div class="q-error"></div>
           <div class="q-actions hidden">
             <a class="play" href="#">播放</a>
-            <a class="dl" href="#" target="_blank">下载</a>
+            <a class="dl" href="#">下载</a>
           </div>
         `;
         grid.appendChild(item);
@@ -607,7 +607,9 @@
               item.classList.remove("loading");
               item.classList.add("ok");
               playEl.href = info.url;
-              dlEl.href = info.url;
+              // 走后端代理下载, 文件名由 Content-Disposition 指定为 "歌名 - 歌手名"
+              dlEl.href = `/song/download?mid=${encodeURIComponent(mid)}&type=${q.code}`;
+              dlEl.download = `${currentTrack?.name || "song"} - ${currentTrack?.artist || ""}`.trim();
               playEl.addEventListener("click", (e) => {
                 e.preventDefault();
                 // 使用 APlayer 播放
