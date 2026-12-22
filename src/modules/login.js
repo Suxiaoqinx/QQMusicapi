@@ -5,13 +5,12 @@
  * - checkExpired         检查凭证是否过期
  * - refreshCredential    刷新凭证
  * - logout               登出
- * - getQrcode            获取 QQ 登录二维码
+ * - getQrcode            获取 QQ / 微信 登录二维码
  * - checkQrcode          检查二维码状态
  * - sendAuthcode         发送手机验证码
  * - phoneAuthorize       手机验证码登录
  *
  * 未实现:
- * - 微信二维码登录 (需 HTML 解析)
  * - 手机客户端二维码 (依赖 MQTT 长连接, 暂未实现)
  */
 
@@ -31,6 +30,18 @@ const QQ_ARGS_RE = /'((?:\\.|[^'])*)'/g;
 const QQ_SIGX_RE = /(?:\?|&)ptsigx=(.+?)&s_url/;
 const QQ_UIN_RE = /(?:\?|&)uin=(.+?)&service/;
 
+// ==================== 微信扫码参数 ====================
+// QQ 音乐网页版微信登录所用 appid (与 y.qq.com 官方 wx_redirect 页一致)
+const WX_APPID = "wx48db31d50e334801";
+const WX_REDIRECT_URI =
+  "https://y.qq.com/portal/wx_redirect.html?login_type=2&surl=https://y.qq.com/";
+const WX_HREF =
+  "https://y.qq.com/mediastyle/music_v17/src/css/popup_wechat.css";
+const BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+const WX_POLL_RE = /window\.wx_errcode=(\d+);window\.wx_code='([^']*)'/;
+const WX_ERRCODE_RE = /window\.wx_errcode=(\d+)/;
+
 export const QrLoginType = {
   QQ: "qq",
   WX: "wx",
@@ -43,14 +54,16 @@ export const QrLoginEvent = {
   CONF: 2,
   REFUSE: 3,
   TIMEOUT: 4,
+  WAIT: -2,
   OTHER: -1,
 };
 
 const EVENT_MAP = {
   0: QrLoginEvent.DONE,
-  66: QrLoginEvent.SCAN,
+  65: QrLoginEvent.TIMEOUT,
+  66: QrLoginEvent.WAIT,
   67: QrLoginEvent.CONF,
-  65: QrLoginEvent.REFUSE,
+  68: QrLoginEvent.REFUSE,
 };
 
 function mapEvent(code) {
@@ -227,17 +240,19 @@ export class LoginApi extends ApiModule {
   }
 
   /**
-   * 获取 QQ 登录二维码
+   * 获取登录二维码
    */
   async getQrcode(type = QrLoginType.QQ) {
     if (type === QrLoginType.QQ) return this._getQQQr();
+    if (type === QrLoginType.WX) return this._getWXQr();
     throw new Error(`暂不支持的二维码类型: ${type}`);
   }
 
   /**
-   * 检查 QQ 二维码状态(简化版: 单次轮询, 不支持长连接监听)
+   * 检查二维码状态(简化版: 单次轮询, 不支持长连接监听)
    */
   async checkQrcode(qrcode) {
+    if (qrcode.type === QrLoginType.WX) return this._checkWXQrcode(qrcode.identifier);
     if (qrcode.type !== QrLoginType.QQ) {
       throw new Error(`暂不支持的二维码类型: ${qrcode.type}`);
     }
@@ -516,5 +531,122 @@ export class LoginApi extends ApiModule {
       );
     }
     return Credential.fromDict(validated);
+  }
+
+  // ==================== 微信扫码 ====================
+
+  /** 获取微信扫码二维码: 从 qrconnect 页面解析 uuid, 再取二维码图片 */
+  async _getWXQr() {
+    const connectUrl =
+      "https://open.weixin.qq.com/connect/qrconnect" +
+      `?appid=${WX_APPID}` +
+      `&redirect_uri=${encodeURIComponent(WX_REDIRECT_URI)}` +
+      "&response_type=code&scope=snsapi_login&state=STATE" +
+      `&href=${encodeURIComponent(WX_HREF)}#wechat_redirect`;
+
+    const page = await this._client.request("GET", connectUrl, null, null, {
+      headers: { Referer: "https://y.qq.com/", "User-Agent": BROWSER_UA },
+    });
+    const match = /uuid=([0-9A-Za-z_-]+)/.exec(page.text ?? "");
+    if (!match) throw new ApiDataError("获取微信二维码 uuid 失败");
+    const uuid = match[1];
+
+    const img = await this._client.request(
+      "GET",
+      `https://open.weixin.qq.com/connect/qrcode/${uuid}`,
+      null,
+      null,
+      {
+        headers: { Referer: "https://open.weixin.qq.com/", "User-Agent": BROWSER_UA },
+        responseType: "arrayBuffer",
+      },
+    );
+    return {
+      data: img.content,
+      type: QrLoginType.WX,
+      mime: "image/jpeg",
+      identifier: uuid,
+    };
+  }
+
+  /**
+   * 轮询微信扫码状态.
+   * 微信侧是长轮询(最多约 25s), 单次调用返回一次状态.
+   * errcode: 408 未扫 / 404 已扫待确认 / 403 已取消 / 402|500 过期 / 405 已确认(带 wx_code)
+   */
+  async _checkWXQrcode(uuid) {
+    let text = "";
+    try {
+      const resp = await this._client.request(
+        "GET",
+        `https://lp.open.weixin.qq.com/connect/l/qrconnect?uuid=${encodeURIComponent(uuid)}&_=${Date.now()}`,
+        null,
+        null,
+        {
+          headers: { Referer: "https://open.weixin.qq.com/", "User-Agent": BROWSER_UA },
+          allowRedirects: false,
+          timeoutMs: 30_000,
+        },
+      );
+      text = resp.text ?? "";
+    } catch (e) {
+      // 长轮询超时/抖动属于正常等待, 二维码仍然有效
+      if (process.env.QQMUSIC_DEBUG === "1") {
+        console.log("[debug] wx poll error:", e.message);
+      }
+      return { event: QrLoginEvent.WAIT };
+    }
+
+    const full = WX_POLL_RE.exec(text);
+    const errCode = Number((full ?? WX_ERRCODE_RE.exec(text) ?? [])[1]);
+    const wxCode = full?.[2] ?? "";
+
+    if (Number.isNaN(errCode)) return { event: QrLoginEvent.WAIT };
+
+    switch (errCode) {
+      case 408:
+        return { event: QrLoginEvent.WAIT };
+      case 404:
+        return { event: QrLoginEvent.SCAN };
+      case 403:
+        return { event: QrLoginEvent.REFUSE };
+      case 402:
+      case 500:
+        return { event: QrLoginEvent.TIMEOUT };
+      case 405: {
+        if (!wxCode) return { event: QrLoginEvent.WAIT };
+        const cred = await this._authorizeWXQr(wxCode);
+        return { event: QrLoginEvent.DONE, credential: cred };
+      }
+      default:
+        if (process.env.QQMUSIC_DEBUG === "1") {
+          console.log("[debug] wx unknown errcode:", errCode, "body:", text.slice(0, 120));
+        }
+        return { event: QrLoginEvent.WAIT };
+    }
+  }
+
+  /** 用微信一次性 code 换取 QQ 音乐凭证 */
+  async _authorizeWXQr(code) {
+    const data = await this._client.execute(
+      this._buildRequest(
+        "music.login.LoginServer",
+        "Login",
+        { code, strAppid: WX_APPID },
+        {
+          comm: { tmeAppID: "qqmusic", tmeLoginType: "1" },
+          allowErrorCodes: LOGIN_ERROR_CODES,
+        },
+      ),
+    );
+    if (process.env.QQMUSIC_DEBUG === "1") {
+      console.log("[debug] WXLogin raw data:", JSON.stringify(data).slice(0, 800));
+    }
+    const validated = this._validateResult(data);
+    const cred = Credential.fromDict(validated);
+    if (!cred.musickey) {
+      throw new LoginError("微信登录未返回 musickey", { data: validated });
+    }
+    return cred;
   }
 }

@@ -361,6 +361,7 @@
       <h2>登录方式</h2>
       <div class="tabs">
         <button class="active" data-tab="qr">QQ 二维码登录</button>
+        <button data-tab="wx">微信二维码登录</button>
         <button data-tab="phone">手机验证码登录</button>
       </div>
 
@@ -385,6 +386,30 @@
           </div>
         </div>
         <div class="msg" id="qrMsg"></div>
+      </div>
+
+      <!-- 微信二维码 -->
+      <div id="wxPanel" class="hidden">
+        <div class="qr-wrap">
+          <div class="qr-box loading" id="wxBox"></div>
+          <div class="qr-info">
+            <div class="qr-state" id="wxState">等待获取二维码…</div>
+            <div class="qr-hint">
+              使用微信「扫一扫」扫描左侧二维码完成登录。<br>
+              微信侧为长轮询，扫码后状态约每 3 秒刷新一次。<br>
+              状态说明：<br>
+              · SCAN  - 已扫码，请在手机上确认<br>
+              · CONF  - 已确认，正在换取凭证<br>
+              · DONE  - 登录成功<br>
+              · REFUSE - 已取消授权<br>
+              · TIMEOUT - 二维码已过期，请刷新
+            </div>
+            <div class="actions">
+              <button id="wxRefreshBtn">刷新二维码</button>
+            </div>
+          </div>
+        </div>
+        <div class="msg" id="wxMsg"></div>
       </div>
 
       <!-- 手机验证码 -->
@@ -652,7 +677,10 @@
         btn.classList.add("active");
         const tab = btn.dataset.tab;
         $("qrPanel").classList.toggle("hidden", tab !== "qr");
+        $("wxPanel").classList.toggle("hidden", tab !== "wx");
         $("phonePanel").classList.toggle("hidden", tab !== "phone");
+        if (tab === "wx" && !wxIdentifier && !wxLoading) loadWxQrCode();
+        if (tab === "wx" && wxIdentifier && !wxPollTimer) wxSchedulePoll(0);
       });
     });
 
@@ -706,18 +734,19 @@
           body: JSON.stringify({ identifier: qrIdentifier, type: "qq" })
         });
         const ev = d.event;
-        const map = { 0: "DONE", 1: "SCAN", 2: "CONF", 3: "REFUSE", 4: "TIMEOUT", "-1": "OTHER" };
+        const map = { 0: "DONE", 1: "SCAN", 2: "CONF", 3: "REFUSE", 4: "TIMEOUT", "-1": "OTHER", "-2": "WAIT" };
         const name = map[ev] || `UNKNOWN(${ev})`;
-        const clsMap = { 0: "done", 1: "scan", 2: "conf", 3: "err", 4: "err", "-1": "err" };
+        const clsMap = { 0: "done", 1: "scan", 2: "conf", 3: "err", 4: "err", "-1": "err", "-2": "" };
         $("qrState").className = `qr-state ${clsMap[ev] || "err"}`;
         const hintMap = {
           0: "登录成功",
           1: "已扫码，请在手机上确认",
           2: "已确认，正在授权…",
           3: "已拒绝登录",
-          4: "二维码已过期，请刷新"
+          4: "二维码已过期，请刷新",
+          "-2": "等待扫码…"
         };
-        $("qrState").textContent = `[${name}] ${hintMap[ev] || "未知状态"}`;
+        $("qrState").textContent = ev === -2 ? "请使用 QQ 扫描二维码，等待扫码…" : `[${name}] ${hintMap[ev] || "未知状态"}`;
 
         if (ev === 0) {
           stopQrPoll();
@@ -734,6 +763,100 @@
     }
 
     $("qrRefreshBtn").addEventListener("click", loadQrCode);
+
+    // ==================== 微信二维码 ====================
+
+    let wxIdentifier = null;
+    let wxPollTimer = null;
+    let wxLoading = false;
+
+    function wxStopPoll() {
+      if (wxPollTimer) { clearTimeout(wxPollTimer); wxPollTimer = null; }
+    }
+
+    function wxSchedulePoll(delay) {
+      wxStopPoll();
+      wxPollTimer = setTimeout(pollWx, delay);
+    }
+
+    async function loadWxQrCode() {
+      wxStopPoll();
+      wxIdentifier = null;
+      wxLoading = true;
+      $("wxBox").className = "qr-box loading";
+      $("wxBox").innerHTML = "";
+      $("wxState").className = "qr-state";
+      $("wxState").textContent = "正在获取微信二维码…";
+      try {
+        const d = await api("/login/qrcode", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ type: "wx" })
+        });
+        wxIdentifier = d.identifier;
+        $("wxBox").className = "qr-box";
+        const img = document.createElement("img");
+        img.src = `data:${d.mime};base64,${d.data}`;
+        img.alt = "微信二维码";
+        $("wxBox").appendChild(img);
+        $("wxState").className = "qr-state";
+        $("wxState").textContent = "请使用微信扫描二维码";
+        wxSchedulePoll(0);
+      } catch (e) {
+        $("wxState").className = "qr-state err";
+        $("wxState").textContent = `获取微信二维码失败: ${e.message}`;
+        showMsg($("wxMsg"), "err", e.message);
+      } finally {
+        wxLoading = false;
+      }
+    }
+
+    async function pollWx() {
+      if (!wxIdentifier) return;
+      const current = wxIdentifier;
+      try {
+        const d = await api("/login/checkQrcode", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ identifier: current, type: "wx" })
+        });
+        // 轮询期间用户可能刷新了二维码，过期的响应直接丢弃
+        if (current !== wxIdentifier) return;
+        const ev = d.event;
+        const names = { 0: "DONE", 1: "SCAN", 2: "CONF", 3: "REFUSE", 4: "TIMEOUT", "-2": "WAIT" };
+        const clsMap = { 0: "done", 1: "scan", 2: "conf", 3: "err", 4: "err", "-2": "" };
+        const hintMap = {
+          0: "登录成功",
+          1: "已扫码，请在微信中确认",
+          2: "已确认，正在换取凭证…",
+          3: "已在微信中取消授权",
+          4: "二维码已过期，请点击刷新"
+        };
+        $("wxState").className = `qr-state ${clsMap[ev] ?? ""}`;
+        $("wxState").textContent = ev === -2
+          ? "请使用微信扫描二维码，等待扫码…"
+          : `[${names[ev] || "UNKNOWN"}] ${hintMap[ev] || "未知状态"}`;
+
+        if (ev === 0) {
+          wxStopPoll();
+          wxIdentifier = null;
+          $("wxMsg").className = "msg";
+          showMsg($("wxMsg"), "ok", "微信登录成功！");
+          checkStatus();
+        } else if (ev === 3 || ev === 4) {
+          wxStopPoll();
+        } else {
+          wxSchedulePoll(1200);
+        }
+      } catch (e) {
+        if (current !== wxIdentifier) return;
+        wxStopPoll();
+        $("wxState").className = "qr-state err";
+        $("wxState").textContent = `轮询失败: ${e.message}`;
+      }
+    }
+
+    $("wxRefreshBtn").addEventListener("click", loadWxQrCode);
 
     // ==================== 手机验证码 ====================
 
