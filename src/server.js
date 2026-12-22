@@ -18,11 +18,13 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { Readable } from "node:stream";
 import { dirname, isAbsolute, resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Koa from "koa";
 import bodyParser from "koa-bodyparser";
 import Router from "@koa/router";
+import { request as undiciRequest } from "undici";
 
 import { Client } from "./client.js";
 import { Platform } from "./versioning.js";
@@ -44,11 +46,58 @@ function fail(code, message, data) {
   return { code, message, data };
 }
 
+// ==================== 下载文件名辅助 ====================
+
+/** 音质代码首字母 -> 扩展名 (兜底, 优先用直链自身的后缀) */
+const EXT_BY_TYPE_PREFIX = {
+  M: ".mp3",
+  C: ".m4a",
+  O: ".ogg",
+  F: ".flac",
+  A: ".flac",
+  Q: ".flac",
+  D: ".m4a",
+  T: ".m4a",
+};
+const ALLOWED_AUDIO_EXTS = new Set([".mp3", ".m4a", ".flac", ".ogg", ".wav", ".ape", ".aac"]);
+
+/** 从直链路径推断扩展名 (QQ 音乐 CDN 形如 /M800xxxx.mp3, /C400xxxx.m4a) */
+function pickAudioExt(url, typeCode) {
+  try {
+    const pathname = new URL(url).pathname;
+    const m = /\.([a-z0-9]{2,5})$/i.exec(pathname);
+    if (m) {
+      const ext = `.${m[1].toLowerCase()}`;
+      if (ALLOWED_AUDIO_EXTS.has(ext)) return ext;
+    }
+  } catch {
+    // 忽略解析失败, 走兜底
+  }
+  return EXT_BY_TYPE_PREFIX[String(typeCode ?? "").charAt(0).toUpperCase()] ?? ".mp3";
+}
+
+/** Windows/macOS 都不允许的字符统一替换掉, 并限制长度 */
+function sanitizeFilename(name) {
+  const cleaned = String(name ?? "")
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_")
+    .replace(/\s+/g, " ")
+    .replace(/^[.\s]+/, "")
+    .replace(/[.\s]+$/, "")
+    .trim()
+    .slice(0, 120);
+  return cleaned || "download";
+}
+
+/** RFC 5987 形式的内容处置头, 保证中文名不乱码 */
+function buildContentDisposition(filename) {
+  const fallback = filename.replace(/[^\x20-\x7e]/g, "_").replace(/"/g, "'") || "download";
+  return `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
+}
+
 /**
  * 将异步路由抛出的异常统一序列化为 JSON.
  */
-async function errorHandler(ctx, next) {
-  try {
+async function errorHandler(ctx, next) {  try {
     await next();
   } catch (e) {
     const err = e;
@@ -244,6 +293,57 @@ function songRouter(client) {
     const typeStr = String(ctx.query.type ?? "MP3_128");
     const fileType = parseSongFileType(typeStr) ?? typeStr;
     ctx.body = ok(await client.song.getPlayUrls(mids, fileType));
+  });
+
+  /**
+   * 下载: 以 "歌名 - 歌手名" 作为默认文件名回传音频流.
+   * 直链属于跨域 CDN 资源, 浏览器会忽略 <a download> 指定的文件名,
+   * 因此这里做一层代理并用 Content-Disposition 指定文件名.
+   */
+  router.get("/download", async (ctx) => {
+    const mid = String(ctx.query.mid ?? "");
+    const typeStr = String(ctx.query.type ?? "M500");
+    if (!mid) ctx.throw(400, "mid 必填");
+    const fileType = parseSongFileType(typeStr) ?? typeStr;
+
+    const [urls, detail] = await Promise.all([
+      client.song.getPlayUrls([mid], fileType),
+      Promise.resolve(client.song.getDetail([mid])).catch(() => null),
+    ]);
+    const info = urls?.[mid];
+    if (!info?.url) ctx.throw(404, info?.error || "无可用直链");
+
+    const track = detail?.tracks?.[0];
+    const title = track?.name ?? "";
+    const artist = (Array.isArray(track?.singer) ? track.singer : [])
+      .map((s) => s?.name)
+      .filter(Boolean)
+      .join("、");
+    const base = [title, artist].filter(Boolean).join(" - ") || mid;
+    const filename = sanitizeFilename(base) + pickAudioExt(info.url, typeStr);
+
+    const upstream = await undiciRequest(info.url, {
+      method: "GET",
+      headers: { "User-Agent": ctx.get("User-Agent") || "Mozilla/5.0" },
+      maxRedirections: 5,
+      bodyTimeout: 120_000,
+      headersTimeout: 30_000,
+    });
+    if (upstream.statusCode >= 400) {
+      ctx.throw(502, `音频源返回 HTTP ${upstream.statusCode}`);
+    }
+    const contentType = String(upstream.headers["content-type"] || "");
+    if (contentType.includes("text/html") || contentType.includes("json")) {
+      ctx.throw(502, `音频源返回了异常内容 (${contentType})`);
+    }
+    ctx.set("Content-Type", contentType || "application/octet-stream");
+    if (upstream.headers["content-length"]) {
+      ctx.set("Content-Length", String(upstream.headers["content-length"]));
+    }
+    ctx.set("Content-Disposition", buildContentDisposition(filename));
+    // undici v6 的 body 是 Node 流(BodyReadable), 老版本才是 Web ReadableStream
+    ctx.body =
+      typeof upstream.body?.pipe === "function" ? upstream.body : Readable.fromWeb(upstream.body);
   });
 
   router.get("/lyric", async (ctx) => {
